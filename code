@@ -1,0 +1,191 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include <Servo.h>
+#include <Wire.h> 
+#include <LiquidCrystal_I2C.h>
+
+// PIN DEFINITIONS
+#define SS_PIN      10
+#define RST_PIN      9
+#define IR_SPOT_1    8   
+#define LDR_SPOT_2   3   
+#define IR_SPOT_3    4   
+#define SERVO_PIN    5
+#define TRIG         6   
+#define ECHO         7
+#define LED_ALARM    A1  
+#define BUTTON_PIN   2   
+
+MFRC522 mfrc522(SS_PIN, RST_PIN);
+Servo gateServo;
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+byte validUID[4] = {0x99, 0xC6, 0xC9, 0x06};
+unsigned long lastScrollTime = 0;
+int scrollPage = 0;
+
+// BILLING & INTERRUPT VARIABLES
+unsigned long entryTimes[3] = {0, 0, 0}; 
+bool spotOccupied[3] = {false, false, false};
+float farePerSec = 0.25; 
+volatile bool showBillFlag = false; 
+
+void setup() {
+  SPI.begin();
+  mfrc522.PCD_Init();
+  lcd.init();
+  lcd.backlight();
+
+  pinMode(IR_SPOT_1, INPUT);
+  pinMode(LDR_SPOT_2, INPUT);
+  pinMode(IR_SPOT_3, INPUT);
+  pinMode(LED_ALARM, OUTPUT);
+  pinMode(TRIG, OUTPUT);
+  pinMode(ECHO, INPUT);
+  
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), buttonISR, FALLING);
+
+  gateServo.attach(SERVO_PIN);
+  gateServo.write(0); 
+  
+  lcd.print("PARKING SYSTEM");
+  delay(2000);
+  lcd.clear();
+}
+
+void buttonISR() {
+  showBillFlag = true;
+}
+
+long getEntranceDist() {
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+  return pulseIn(ECHO, HIGH) * 0.034 / 2;
+}
+
+// --- UPDATED BILLING FUNCTION (Shows Header ONCE, then all slots) ---
+void processBilling() {
+  // 1. SHOW THE HEADER ONLY ONCE AT THE START
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("--- BILLING ---");
+  lcd.setCursor(0, 1);
+  lcd.print("FARE: 0.25 RS/S");
+  delay(2500); 
+
+  // 2. CYCLE THROUGH ALL 3 SLOTS
+  for (int i = 0; i < 3; i++) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("SLOT "); lcd.print(i + 1);
+    
+    if (spotOccupied[i]) {
+      unsigned long duration = (millis() - entryTimes[i]) / 1000;
+      float totalFare = duration * farePerSec;
+      
+      lcd.print(": "); lcd.print(duration); lcd.print(" SEC");
+      lcd.setCursor(0, 1);
+      lcd.print("FARE RS: "); lcd.print(totalFare);
+    } else {
+      lcd.print(": EMPTY");
+      lcd.setCursor(0, 1);
+      lcd.print("FARE RS: 0.00");
+    }
+    delay(3000); // Show each slot for 3 seconds
+  }
+  
+  showBillFlag = false; 
+  lcd.clear();
+}
+
+void loop() {
+  if (showBillFlag) {
+    processBilling();
+  }
+
+  // SENSOR UPDATES
+  bool s1 = (digitalRead(IR_SPOT_1) == LOW); 
+  bool s2 = (digitalRead(LDR_SPOT_2) == HIGH);
+  bool s3 = (digitalRead(IR_SPOT_3) == LOW);
+  bool currentStatus[3] = {s1, s2, s3};
+
+  for (int i = 0; i < 3; i++) {
+    if (currentStatus[i] && !spotOccupied[i]) {
+      spotOccupied[i] = true;
+      entryTimes[i] = millis(); 
+    }
+    if (!currentStatus[i] && spotOccupied[i]) {
+      spotOccupied[i] = false;
+      entryTimes[i] = 0; 
+    }
+  }
+
+  int available = 0;
+  if (!s1) available++;
+  if (!s2) available++;
+  if (!s3) available++;
+
+  // NORMAL SCROLLING MONITOR
+  if (millis() - lastScrollTime > 2000) {
+    scrollPage = !scrollPage;
+    lastScrollTime = millis();
+    lcd.clear();
+  }
+
+  if(!showBillFlag) {
+    lcd.setCursor(0, 0);
+    if (scrollPage == 0) {
+      lcd.print("S1:"); lcd.print(s1 ? "OCCP" : "FREE");
+      lcd.print(" S2:"); lcd.print(s2 ? "OCCP" : "FREE");
+    } else {
+      lcd.print("S3:"); lcd.print(s3 ? "OCCP" : "FREE");
+      lcd.print(" TOTAL: 3");
+    }
+    lcd.setCursor(0, 1);
+    lcd.print("AVAILABLE: "); lcd.print(available);
+  }
+
+  // GATE LOGIC
+  long dist = getEntranceDist();
+  if (dist > 0 && dist < 10) {
+    if (available > 0) {
+      lcd.clear();
+      lcd.print("SCAN RFID CARD");
+      unsigned long timer = millis();
+      bool access = false;
+      while (millis() - timer < 5000) {
+        if (mfrc522.PICC_IsNewCardPresent() && mfrc522.PICC_ReadCardSerial()) {
+          access = true;
+          for (byte i = 0; i < 4; i++) {
+            if (mfrc522.uid.uidByte[i] != validUID[i]) access = false;
+          }
+          break;
+        }
+      }
+
+      if (access) {
+        lcd.clear();
+        lcd.print("ACCESS ALLOWED");
+        gateServo.write(90);
+        delay(4000);
+        gateServo.write(0);
+      } else {
+        lcd.clear();
+        lcd.print("ACCESS DENIED");
+        digitalWrite(LED_ALARM, HIGH);
+        delay(2000);
+        digitalWrite(LED_ALARM, LOW);
+      }
+    } else {
+      lcd.clear();
+      lcd.print("PARKING FULL!");
+      delay(2000);
+    }
+    lcd.clear();
+  }
+  delay(100);
+}
