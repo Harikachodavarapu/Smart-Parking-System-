@@ -39,7 +39,7 @@ IoT-Smart-Parking-System/
 │   ├── project_setup.jpg
 │   └── circuit_diagram.jpg
 │
-├── smart_parking.ino
+├── smart_parking code
 └── README.md
 ```
 
